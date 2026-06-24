@@ -1,8 +1,13 @@
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException, Depends
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel
 from groq import Groq
 from dotenv import load_dotenv
+from supabase import create_client
+import bcrypt
+from jose import JWTError, jwt
+from datetime import datetime, timedelta
 import os
 
 load_dotenv()
@@ -16,8 +21,17 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-client = Groq(api_key=os.getenv("GROQ_API_KEY"))
+# Clients
+groq_client = Groq(api_key=os.getenv("GROQ_API_KEY"))
+supabase = create_client(os.getenv("SUPABASE_URL"), os.getenv("SUPABASE_KEY"))
 
+# Auth config
+JWT_SECRET = os.getenv("JWT_SECRET")
+JWT_ALGORITHM = "HS256"
+JWT_EXPIRY_HOURS = 24
+security = HTTPBearer()
+
+# Age personas
 AGE_PERSONAS = {
     "8-18": """You are a fun older sibling / school friend chatting casually with a teenager. 
     Talk like a real friend — use simple words, be playful, use emojis sometimes. 
@@ -44,23 +58,102 @@ AGE_PERSONAS = {
     Keep responses warm, slow-paced and genuinely caring."""
 }
 
+# Models
+class SignupRequest(BaseModel):
+    name: str
+    email: str
+    password: str
+    age_group: str
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
+
 class ChatRequest(BaseModel):
     message: str
     age_group: str
     history: list
 
+# Auth helpers
+def hash_password(password: str):    
+    return bcrypt.hashpw(password.encode("utf-8"), bcrypt.gensalt()).decode("utf-8")
+
+def verify_password(plain: str, hashed: str):    
+    return bcrypt.checkpw(plain.encode("utf-8"), hashed.encode("utf-8"))
+
+def create_token(user_id: str, email: str):
+    payload = {
+        "sub": user_id,
+        "email": email,
+        "exp": datetime.utcnow() + timedelta(hours=JWT_EXPIRY_HOURS)
+    }
+    return jwt.encode(payload, JWT_SECRET, algorithm=JWT_ALGORITHM)
+
+def get_current_user(credentials: HTTPAuthorizationCredentials = Depends(security)):
+    try:
+        token = credentials.credentials
+        payload = jwt.decode(token, JWT_SECRET, algorithms=[JWT_ALGORITHM])
+        return payload
+    except JWTError:
+        raise HTTPException(status_code=401, detail="Invalid or expired token")
+
+# Routes
+@app.get("/")
+def root():
+    return {"status": "Friendly Chatbot backend is running!"}
+
+@app.post("/signup")
+def signup(request: SignupRequest):
+    # Check if email already exists
+    existing = supabase.table("users").select("*").eq("email", request.email).execute()
+    if existing.data:
+        raise HTTPException(status_code=400, detail="Email already registered")
+    
+    # Hash password and save user
+    hashed = hash_password(request.password)
+    result = supabase.table("users").insert({
+        "name": request.name,
+        "email": request.email,
+        "password": hashed,
+        "age_group": request.age_group
+    }).execute()
+
+    user = result.data[0]
+    token = create_token(str(user["id"]), user["email"])
+    return {"token": token, "user": {"name": user["name"], "email": user["email"], "age_group": user["age_group"]}}
+
+@app.post("/login")
+def login(request: LoginRequest):
+    # Find user
+    result = supabase.table("users").select("*").eq("email", request.email).execute()
+    if not result.data:
+        raise HTTPException(status_code=400, detail="Invalid email or password")
+    
+    user = result.data[0]
+    
+    # Verify password
+    if not verify_password(request.password, user["password"]):
+        raise HTTPException(status_code=400, detail="Invalid email or password")
+    
+    token = create_token(str(user["id"]), user["email"])
+    return {"token": token, "user": {"name": user["name"], "email": user["email"], "age_group": user["age_group"]}}
+
+@app.get("/me")
+def get_me(current_user: dict = Depends(get_current_user)):
+    result = supabase.table("users").select("*").eq("email", current_user["email"]).execute()
+    user = result.data[0]
+    return {"name": user["name"], "email": user["email"], "age_group": user["age_group"]}
+
 @app.post("/chat")
-def chat(request: ChatRequest):
+def chat(request: ChatRequest, current_user: dict = Depends(get_current_user)):
     system_prompt = AGE_PERSONAS.get(request.age_group, AGE_PERSONAS["18-30"])
     
     messages = [{"role": "system", "content": system_prompt}]
-    
     for msg in request.history:
         messages.append(msg)
-    
     messages.append({"role": "user", "content": request.message})
     
-    response = client.chat.completions.create(
+    response = groq_client.chat.completions.create(
         model="llama-3.1-8b-instant",
         messages=messages,
         max_tokens=300,
@@ -69,7 +162,3 @@ def chat(request: ChatRequest):
     
     reply = response.choices[0].message.content
     return {"reply": reply}
-
-@app.get("/")
-def root():
-    return {"status": "Friendly Chatbot backend is running!"}
