@@ -1,0 +1,6 @@
+# Environment variables (API keys - never push these)
+backend/.env
+backend/venv/
+node_modules/
+frontend/.next/
+.env
